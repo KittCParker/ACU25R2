@@ -1,0 +1,19 @@
+﻿using System.Collections.Generic;
+using PX.Objects.IN;
+
+namespace PX.Objects.PO.LandedCosts
+{
+	public class INAdjustmentWrapper
+	{
+		public INAdjustmentWrapper(INRegister doc, ICollection<INTran> transactions)
+		{
+			Document = doc;
+			Transactions = transactions;
+		}
+
+		public INRegister Document { get; }
+
+		public ICollection<INTran> Transactions { get; }
+	}
+}
+

@@ -1,0 +1,18 @@
+<template>
+	<!-- 2-column, 50/50 -->
+
+	<qp-template id="formFilter" name="1-1" class="equal-height" wg-container="Filter_form">
+		<qp-fieldset id="fsColumnA" slot="A" view.bind="FilterView">
+			<field name="ProjectID" commit-changes="true"></field>
+		</qp-fieldset>
+
+		<qp-fieldset id="fsColumnB" slot="B" view.bind="FilterView">
+			<field name="ToTaskID"></field>
+		</qp-fieldset>
+	</qp-template>
+
+	<qp-grid id="grid" view.bind="Records"></qp-grid>
+</template>
+
+
+

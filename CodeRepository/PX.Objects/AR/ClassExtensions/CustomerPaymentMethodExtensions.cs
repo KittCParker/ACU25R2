@@ -1,0 +1,12 @@
+﻿using PX.Data;
+namespace PX.Objects.AR
+{
+	public static class CustomerPaymentMethodExtensions
+	{
+		public static CustomerPaymentMethod CreateCopy(this CustomerPaymentMethod cpm, PXCache cache)
+		{
+			CustomerPaymentMethod ret = cache.CreateCopy(cpm) as CustomerPaymentMethod;
+			return ret;
+		}
+	}
+}

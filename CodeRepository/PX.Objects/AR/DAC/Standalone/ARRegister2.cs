@@ -1,0 +1,32 @@
+using System;
+using PX.Data;
+
+namespace PX.Objects.AR.Standalone
+{
+	[PXHidden]
+	[Serializable]
+	public partial class ARRegister2 : AR.ARRegister
+	{
+		#region DocType
+		public new abstract class docType : PX.Data.BQL.BqlString.Field<docType> { }
+		#endregion
+		#region RefNbr
+		public new abstract class refNbr : PX.Data.BQL.BqlString.Field<refNbr> { }
+		#endregion
+		#region CuryInfoID
+		public new abstract class curyInfoID : PX.Data.BQL.BqlLong.Field<curyInfoID> { }
+		[PXDBLong]
+		public override long? CuryInfoID
+		{
+			get;
+			set;
+		}
+		#endregion
+		#region ClosedFinPeriodID
+		public new abstract class closedFinPeriodID : PX.Data.BQL.BqlString.Field<closedFinPeriodID> { }
+		#endregion
+		#region ClosedTranPeriodID
+		public new abstract class closedTranPeriodID : PX.Data.BQL.BqlString.Field<closedTranPeriodID> { }
+		#endregion
+	}
+}

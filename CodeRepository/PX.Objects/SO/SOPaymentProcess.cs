@@ -1,0 +1,634 @@
+﻿using PX.Common;
+using PX.Data;
+using PX.Objects.AR;
+using PX.Objects.AR.CCPaymentProcessing.Common;
+using PX.Objects.AR.GraphExtensions;
+using PX.Objects.CA;
+using PX.Objects.CM;
+using PX.Objects.Common.Attributes;
+using PX.Objects.CS;
+using PX.Objects.Extensions.PaymentTransaction;
+using PX.Objects.GL;
+using PX.Objects.SO.DAC.Unbound;
+using PX.Objects.SO.GraphExtensions;
+using PX.Objects.SO.Interfaces;
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.Linq;
+
+namespace PX.Objects.SO
+{
+	[TableAndChartDashboardType]
+	public class SOPaymentProcess : PXGraph<SOPaymentProcess>
+	{
+		#region Members
+
+		public PXCancel<SOPaymentProcessFilter> Cancel;
+		public PXAction<SOPaymentProcessFilter> viewDocument;
+		public PXAction<SOPaymentProcessFilter> viewRelatedDocument;
+
+		public PXFilter<SOPaymentProcessFilter> Filter;
+
+		[PXFilterable]
+		public PXFilteredProcessing<SOPaymentProcessResult, SOPaymentProcessFilter> Payments;
+
+		#endregion Members
+
+		#region Initialize
+
+		public SOPaymentProcess()
+		{
+			Views.Caches.Remove(typeof(SOPaymentProcessFilter));
+			Views.Caches.Remove(typeof(SOPaymentProcessResult));
+		}
+
+		#endregion // Initialize
+
+		#region Request Data
+
+		public IEnumerable payments()
+		{
+			if (PXView.MaximumRows == 1 && PXView.Searches?.Length == 2 &&
+				PXView.Searches.All(f => f is string s && !string.IsNullOrEmpty(s)))
+			{
+				var cached = Payments.Cache.Locate(new SOPaymentProcessResult()
+				{
+					DocType = (string)PXView.Searches[0],
+					RefNbr = (string)PXView.Searches[1]
+				});
+
+				if (cached != null)
+					return new object[] { cached };
+			}
+
+			PXSelectBase<ARPayment> query = GetView();
+			AddFilters(query, Filter.Current);
+
+			VerifyNonDBFields(out bool filtersContainNonDBField, out bool sortsContainNonDBField);
+
+			var resultList = new List<SOPaymentProcessResult>();
+
+			int startRow = filtersContainNonDBField || sortsContainNonDBField ? 0 : PXView.StartRow;
+			int maximumRows = filtersContainNonDBField || sortsContainNonDBField ? -1 : PXView.MaximumRows;
+			int totalRows = 0;
+
+			using (new PXFieldScope(query.View, GetViewFieldList()))
+			{
+				foreach (PXResult<ARPayment> row in query.View.Select(PXView.Currents, GetParameters(Filter.Current), PXView.Searches, PXView.SortColumns, PXView.Descendings,
+					PXView.Filters, ref startRow, maximumRows, ref totalRows))
+				{
+					SOPaymentProcessResult newRow = CreateSOPaymentProcessResult(row);
+					resultList.Add(newRow);
+				}
+			}
+
+			PXView.StartRow = 0;
+
+			return CreateDelegateResult(resultList, totalRows, filtersContainNonDBField, sortsContainNonDBField);
+		}
+
+		protected virtual PXSelectBase<ARPayment> GetView()
+		{
+			return new PXSelectJoin<ARPayment,
+						InnerJoin<PaymentMethod, On<ARPayment.paymentMethodID, Equal<PaymentMethod.paymentMethodID>>,
+						InnerJoin<ARPaymentTotals, On<ARPayment.docType, Equal<ARPaymentTotals.docType>, And<ARPayment.refNbr, Equal<ARPaymentTotals.refNbr>>>,
+						LeftJoin<SOOrder, On<ARPaymentTotals.adjdOrderType, Equal<SOOrder.orderType>, And<ARPaymentTotals.adjdOrderNbr, Equal<SOOrder.orderNbr>>>,
+						LeftJoin<SOInvoice, On<ARPaymentTotals.adjdDocType, Equal<SOInvoice.docType>, And<ARPaymentTotals.adjdRefNbr, Equal<SOInvoice.refNbr>>>,
+						LeftJoin<ARInvoice, On<ARPaymentTotals.adjdDocType, Equal<ARInvoice.docType>, And<ARPaymentTotals.adjdRefNbr, Equal<ARInvoice.refNbr>>>,
+						LeftJoin<ExternalTransaction, On<ExternalTransaction.transactionID, Equal<ARPayment.cCActualExternalTransactionID>>,
+						LeftJoin<SOAdjust, On<ARPayment.docType, Equal<SOAdjust.adjgDocType>, And<ARPayment.refNbr, Equal<SOAdjust.adjgRefNbr>,
+							And<SOAdjust.adjdOrderType, Equal<ARPaymentTotals.adjdOrderType>, And<SOAdjust.adjdOrderNbr, Equal<ARPaymentTotals.adjdOrderNbr>>>>>,
+						LeftJoin<CCProcessingCenter, On<ARPayment.processingCenterID, Equal<CCProcessingCenter.processingCenterID>>,
+						LeftJoin<ARAdjust, On<ARPayment.docType, Equal<ARAdjust.adjgDocType>, And<ARPayment.refNbr, Equal<ARAdjust.adjgRefNbr>,
+							And<ARAdjust.adjdDocType, Equal<ARPaymentTotals.adjdDocType>, And<ARAdjust.adjdRefNbr, Equal<ARPaymentTotals.adjdRefNbr>>>>>>>>>>>>>>,
+						Where<ARPayment.isCCPayment, Equal<True>,
+							And<ARPayment.pendingProcessing, Equal<True>,
+							And<ARPayment.released, NotEqual<True>,
+							And<ARPayment.voided, NotEqual<True>,
+							And2<Where2< // Single Application
+								Where<ARPaymentTotals.invoiceCntr, Equal<Zero>, And<ARPaymentTotals.adjdOrderNbr, IsNotNull>>, // Only links to unique order
+								Or2<Where<ARPaymentTotals.orderCntr, Equal<Zero>, And<ARPaymentTotals.adjdRefNbr, IsNotNull>>, // Only links to unique invoice
+								Or<Where<ARPaymentTotals.adjdOrderType, Equal<SOInvoice.sOOrderType>, // Invoice has only links to unique order, and it is the same order which payment refers to
+									And<ARPaymentTotals.adjdOrderNbr, Equal<SOInvoice.sOOrderNbr>>>>>>,
+							And<ARPayment.docType, In3<ARDocType.prepayment, ARDocType.payment>,
+							And<ARPayment.hold, Equal<False>,
+							And<PaymentMethod.isActive, Equal<True>,
+							And<PaymentMethod.useForAR, Equal<True>,
+							And2<Where2< // If Invoice: Invoice released <> true / If Sales Order: Order status <> completed
+								Where<ARPaymentTotals.adjdRefNbr, IsNotNull, And<SOInvoice.released, NotEqual<True>>>,
+								Or<Where<ARPaymentTotals.adjdRefNbr, IsNull, And<SOOrder.completed, NotEqual<True>>>>>,
+							// Invoice BachModule = SO (or it is Order)
+							And<Where<ARPaymentTotals.adjdRefNbr, IsNull, Or<SOInvoice.refNbr, IsNotNull>>>>>>>>>>>>>>(this);
+		}
+
+		protected virtual void AddFilters(PXSelectBase<ARPayment> view, SOPaymentProcessFilter filter)
+		{
+			if (filter.CustomerID != null)
+				view.WhereAnd<Where<Current<SOPaymentProcessFilter.customerID>, Equal<ARPayment.customerID>>>();
+
+			if (filter.StartDate != null)
+				view.WhereAnd<Where<Current<SOPaymentProcessFilter.startDate>, LessEqual<ARPayment.docDate>>>();
+
+			if (filter.EndDate != null)
+				view.WhereAnd<Where<Current<SOPaymentProcessFilter.endDate>, GreaterEqual<ARPayment.docDate>>>();
+
+			switch (filter.Action)
+			{
+				case SOPaymentProcessFilter.action.CaptureCCPayment:
+					view.WhereAnd<Where<ARPayment.isCCAuthorized, Equal<True>,
+						And<ARPayment.isCCCaptureFailed, NotEqual<True>>>>();
+					break;
+
+				case SOPaymentProcessFilter.action.ValidateCCPayment:
+					view.WhereAnd<Where<ARPayment.syncLock, Equal<True>,
+						Or<ExternalTransaction.transactionID, IsNull,
+						Or<ExternalTransaction.procStatus,
+							In3<ExtTransactionProcStatusCode.authorizeHeldForReview,
+								ExtTransactionProcStatusCode.captureHeldForReview,
+								ExtTransactionProcStatusCode.creditHeldForReview,
+								ExtTransactionProcStatusCode.voidHeldForReview>,
+						Or<Where<ARPayment.isCCAuthorized, Equal<True>,
+							And<ExternalTransaction.fundHoldExpDate, Less<Required<ExternalTransaction.fundHoldExpDate>>>>>>>>>();
+					break;
+
+				case SOPaymentProcessFilter.action.VoidExpiredCCPayment:
+					view.WhereAnd<Where<ARPayment.isCCAuthorized, Equal<True>,
+						And<ExternalTransaction.fundHoldExpDate,
+							Less<Required<ExternalTransaction.fundHoldExpDate>>,
+						And<ARPayment.pMInstanceID, IsNotNull,
+						And<CCProcessingCenter.isExternalAuthorizationOnly, NotEqual<True>,
+						And<CCProcessingCenter.reauthRetryNbr, Greater<Zero>>>>>>>();
+					break;
+
+				case SOPaymentProcessFilter.action.ReAuthorizeCCPayment:
+					view.WhereAnd<Where<ARPayment.isCCAuthorized, NotEqual<True>,
+						And<ARPayment.isCCCaptured, NotEqual<True>,
+						And<ARPayment.pMInstanceID, IsNotNull,
+						And<ARPayment.cCReauthDate, Less<Required<ARPayment.cCReauthDate>>,
+						And<ARPayment.cCReauthTriesLeft, Greater<Zero>>>>>>>();
+					break;
+
+				case SOPaymentProcessFilter.action.IncreaseCCPayment:
+					view.WhereAnd<Where<ARPayment.isCCAuthorized, Equal<True>,
+						And<ARPayment.isCCCaptured, NotEqual<True>,
+						And<CCProcessingCenter.allowAuthorizedIncrement, Equal<True>,
+						And2<Where<Add<IsNull<SOOrder.authorizedPaymentCntr, Zero>, IsNull<ARInvoice.authorizedPaymentCntr, Zero>>, Equal<One>>,
+						And<Where<SOOrder.curyUnpaidBalance, Greater<decimal0>, And<ARPaymentTotals.invoiceCntr, Equal<Zero>,
+							Or<ARInvoice.curyUnpaidBalance, Greater<decimal0>>>>>>>>>>();
+					break;
+
+				default:
+					view.WhereAnd<Where<True, Equal<False>>>();
+					break;
+			}
+		}
+
+		protected virtual object[] GetParameters(SOPaymentProcessFilter filter)
+		{
+			var parameters = new List<object>();
+
+			if (filter.Action.IsIn(
+				SOPaymentProcessFilter.action.ValidateCCPayment,
+				SOPaymentProcessFilter.action.VoidExpiredCCPayment,
+				SOPaymentProcessFilter.action.ReAuthorizeCCPayment))
+			{
+				parameters.Add(PXTimeZoneInfo.Now);
+			}
+
+			return parameters.ToArray();
+		}
+
+
+		protected virtual SOPaymentProcessResult CreateSOPaymentProcessResult(PXResult<ARPayment> row)
+		{
+			var payment = PropertyTransfer.Transfer(row.GetItem<ARPayment>(), new SOPaymentProcessResult());
+			var transaction = row.GetItem<ExternalTransaction>();
+			var order = row.GetItem<SOOrder>();
+			var invoice = row.GetItem<ARInvoice>();
+			var aradjust = row.GetItem<ARAdjust>();
+			var soadjust = row.GetItem<SOAdjust>();
+			var processingCenter = row.GetItem<CCProcessingCenter>();
+
+			bool isInvoice = invoice?.RefNbr != null;
+			payment.RelatedDocument = isInvoice ? SOPaymentProcessResult.relatedDocument.ListAttribute.Invoice :
+				SOPaymentProcessResult.relatedDocument.ListAttribute.SalesOrder;
+			payment.RelatedDocumentNumber = isInvoice ? invoice.RefNbr : order.OrderNbr;
+			payment.RelatedDocumentType = isInvoice ? invoice.DocType : order.OrderType;
+
+			var multiStatusAttribute = Payments.Cache
+				.GetAttributesReadonly<SOPaymentProcessResult.relatedDocumentStatus>()
+				.OfType<MultiDocumentStatusListAttribute>().FirstOrDefault();
+
+			payment.RelatedDocumentStatus = isInvoice ?
+				multiStatusAttribute?.GetDocumentStatusValue(Caches[typeof(SOInvoice)], invoice.Status) :
+				multiStatusAttribute?.GetDocumentStatusValue(Caches[typeof(SOOrder)], order.Status);
+
+			payment.RelatedDocumentCreditTerms = isInvoice ? invoice.TermsID : order.TermsID;
+			payment.RelatedDocumentCuryInfoID = isInvoice ? aradjust.AdjgCuryInfoID : soadjust.AdjgCuryInfoID;
+			payment.RelatedDocumentCuryID = isInvoice ? invoice.CuryID : order.CuryID;
+
+			payment.RelatedTranProcessingStatus = transaction?.ProcStatus;
+			payment.FundHoldExpDate = transaction?.FundHoldExpDate;
+			payment.RelatedDocumentPaymentCntr = (invoice?.AuthorizedPaymentCntr ?? 0) + (order?.AuthorizedPaymentCntr ?? 0);
+			payment.CuryRelatedDocumentAppliedAmount = isInvoice ? aradjust.CuryAdjgAmt : soadjust.CuryAdjgAmt;
+
+			var cached = (SOPaymentProcessResult)Payments.Cache.Locate(payment);
+			if (cached == null)
+			{
+				Payments.Cache.Hold(payment);
+			}
+			else
+			{
+				payment.Selected = cached.Selected;
+				payment.ErrorDescription = cached.ErrorDescription;
+			}
+
+			// Only if payment amount can be incresaed
+			payment.CuryRelatedDocumentUnpaidAmount = isInvoice ? invoice.CuryUnpaidBalance : order.CuryUnpaidBalance;
+			if (payment.CuryRelatedDocumentUnpaidAmount > 0
+				&& processingCenter?.AllowAuthorizedIncrement == true
+				&& payment.RelatedDocumentPaymentCntr == 1)
+			{
+				payment.RelatedDocumentUnpaidAmount = isInvoice ? invoice.UnpaidBalance : order.UnpaidBalance;
+				if (payment.CuryID != payment.RelatedDocumentCuryID)
+				{
+					payment.IncreasedAuthorizedAmount = payment.DocBal + payment.RelatedDocumentUnpaidAmount;
+					PXCurrencyAttribute.CuryConvCury<SOPaymentProcessResult.curyInfoID>(Filter.Cache, payment, payment.IncreasedAuthorizedAmount ?? 0, out var curyIncreasedAmount);
+					payment.CuryIncreasedAuthorizedAmount = curyIncreasedAmount;
+				}
+				else
+				{
+					payment.CuryIncreasedAuthorizedAmount = payment.CuryDocBal + payment.CuryRelatedDocumentUnpaidAmount;
+				}
+				payment.CuryIncreasedAppliedAmount = payment.CuryRelatedDocumentAppliedAmount + payment.CuryIncreasedAuthorizedAmount - payment.CuryDocBal;
+			}
+			return payment;
+		}
+
+		protected virtual void VerifyNonDBFields(out bool filtersContainNonDbField, out bool sortsContainNonDbField)
+		{
+			const string RelatedDocument = "RelatedDocument";
+
+			filtersContainNonDbField = PXView.Filters != null && ((PXFilterRow[])PXView.Filters)
+				.Any(f => f?.DataField?.Contains(RelatedDocument, StringComparison.OrdinalIgnoreCase) == true ||
+				f?.DataField?.Contains(nameof(SOPaymentProcessResult.Selected)) == true ||
+				f?.DataField?.Contains(nameof(SOPaymentProcessResult.ErrorDescription)) == true ||
+				f?.DataField?.Contains(nameof(SOPaymentProcessResult.RelatedTranProcessingStatus)) == true) == true;
+
+			sortsContainNonDbField = PXView.SortColumns?.Any(c => c?.Contains(RelatedDocument, StringComparison.OrdinalIgnoreCase) == true ||
+				c?.Contains(nameof(SOPaymentProcessResult.Selected)) == true ||
+				c?.Contains(nameof(SOPaymentProcessResult.ErrorDescription)) == true ||
+				c?.Contains(nameof(SOPaymentProcessResult.RelatedTranProcessingStatus)) == true) == true;
+		}
+
+		protected virtual IEnumerable<Type> GetViewFieldList()
+		{
+			return new Type[]
+			{
+				typeof(ARPayment),
+				typeof(ExternalTransaction.procStatus),
+				typeof(ExternalTransaction.fundHoldExpDate),
+				typeof(SOOrder.orderType),
+				typeof(SOOrder.orderNbr),
+				typeof(SOOrder.status),
+				typeof(SOOrder.termsID),
+				typeof(SOOrder.curyUnpaidBalance),
+				typeof(SOOrder.unpaidBalance),
+				typeof(SOOrder.curyID),
+				typeof(SOOrder.authorizedPaymentCntr),
+				typeof(ARInvoice.docType),
+				typeof(ARInvoice.refNbr),
+				typeof(ARInvoice.status),
+				typeof(ARInvoice.termsID),
+				typeof(ARInvoice.curyUnpaidBalance),
+				typeof(ARInvoice.unpaidBalance),
+				typeof(ARInvoice.curyID),
+				typeof(ARInvoice.authorizedPaymentCntr),
+				typeof(ARAdjust.adjgCuryInfoID),
+				typeof(ARAdjust.curyAdjgAmt),
+				typeof(ARAdjust.curyAdjgAmt),
+				typeof(SOAdjust.adjgCuryInfoID),
+				typeof(SOAdjust.curyAdjgAmt),
+				typeof(SOAdjust.curyAdjgAmt),
+				typeof(CCProcessingCenter.allowAuthorizedIncrement)
+			};
+		}
+
+		protected virtual PXDelegateResult CreateDelegateResult(List<SOPaymentProcessResult> resultList, 
+			int totalRows, bool filtersContainNonDBField, bool sortsContainNonDBField)
+		{
+			PXDelegateResult delegateResult = new PXDelegateResult();
+			delegateResult.IsResultFiltered = !filtersContainNonDBField;
+			delegateResult.IsResultTruncated = totalRows > resultList.Count;
+
+			if (!sortsContainNonDBField)
+			{
+				delegateResult.IsResultSorted = true;
+
+				if (!PXView.ReverseOrder)
+				{
+					delegateResult.AddRange(resultList);
+				}
+				else
+				{
+					var sortedList = PXView.Sort(resultList);
+					delegateResult.AddRange(sortedList.Cast<SOPaymentProcessResult>());
+				}
+			}
+			else
+			{
+				delegateResult.AddRange(resultList);
+			}
+
+			return delegateResult;
+		}
+
+		#endregion // Request Data
+		
+		#region Buttons
+
+		[PXUIField(DisplayName = "", MapEnableRights = PXCacheRights.Select, MapViewRights = PXCacheRights.Select)]
+		[PXEditDetailButton]
+		public virtual IEnumerable ViewDocument(PXAdapter adapter)
+		{
+			SOPaymentProcessResult line = Payments.Current;
+			if (line == null) return adapter.Get();
+
+			var graph = PXGraph.CreateInstance<ARPaymentEntry>();
+			graph.Document.Current = graph.Document.Search<ARPayment.refNbr>(line.RefNbr, line.DocType);
+			throw new PXRedirectRequiredException(graph, true, "View Document") { Mode = PXBaseRedirectException.WindowMode.NewWindow };
+		}
+
+		[PXUIField(DisplayName = "View Document", Visible = false, MapEnableRights = PXCacheRights.Select, MapViewRights = PXCacheRights.Select)]
+		[PXButton]
+		public virtual IEnumerable ViewRelatedDocument(PXAdapter adapter)
+		{
+			SOPaymentProcessResult line = Payments.Current;
+			if (line == null) return adapter.Get();
+
+			PXGraph graph;
+
+			if (line.RelatedDocument == SOPaymentProcessResult.relatedDocument.ListAttribute.Invoice)
+			{
+				var invoiceEntry = PXGraph.CreateInstance<SOInvoiceEntry>();
+				invoiceEntry.Document.Current = invoiceEntry.Document.Search<SOInvoice.refNbr>(line.RelatedDocumentNumber, line.RelatedDocumentType);
+				graph = invoiceEntry;
+			}
+			else
+			{
+				var orderEntry = PXGraph.CreateInstance<SOOrderEntry>();
+				orderEntry.Document.Current = orderEntry.Document.Search<SOOrder.orderNbr>(line.RelatedDocumentNumber, line.RelatedDocumentType);
+				graph = orderEntry;
+			}
+
+			throw new PXRedirectRequiredException(graph, true, "View Document") { Mode = PXBaseRedirectException.WindowMode.NewWindow };
+		}
+
+		#endregion // Buttons
+
+		#region Events
+
+		protected virtual void _(Events.FieldUpdated<SOPaymentProcessFilter.action> eventArgs)
+		{
+			Payments.Cache.Clear();
+		}
+
+		protected virtual void _(Events.RowSelected<SOPaymentProcessFilter> eventArgs)
+		{
+			PXUIFieldAttribute.SetVisible<SOPaymentProcessFilter.increaseBeforeCapture>(eventArgs.Cache, null,
+				Filter.Current?.Action == SOPaymentProcessFilter.action.CaptureCCPayment);
+
+			var filter = Filter.Current;
+			var cache = Filter.Cache;
+			if (filter == null) return;
+			
+			var action = filter.Action;
+			if (action == SOPaymentProcessFilter.action.CaptureCCPayment && filter.IncreaseBeforeCapture == true)
+				action = SOPaymentProcessFilter.action.IncreaseAndCaptureCCPayment;
+
+			Payments.SetProcessDelegate(payments =>
+				CreateInstance<SOPaymentProcess>().ProcessPayments(payments, action));
+
+			ShowTranWillBeReauthorizedWarning(cache, filter);
+		}
+
+		protected virtual void _(Events.RowSelected<SOPaymentProcessResult> eventArgs)
+		{
+			if (Filter.Current == null)
+				return;
+
+			PXUIFieldAttribute.SetVisible<SOPaymentProcessResult.fundHoldExpDate>(eventArgs.Cache, null,
+				Filter.Current.Action == SOPaymentProcessFilter.action.VoidExpiredCCPayment);
+			bool isIncreaseAction = Filter.Current.Action == SOPaymentProcessFilter.action.IncreaseCCPayment ||
+				(Filter.Current.Action == SOPaymentProcessFilter.action.CaptureCCPayment && Filter.Current.IncreaseBeforeCapture == true);
+			PXUIFieldAttribute.SetVisible<SOPaymentProcessResult.curyIncreasedAuthorizedAmount>(eventArgs.Cache, null, isIncreaseAction);
+			PXUIFieldAttribute.SetVisible<SOPaymentProcessResult.curyIncreasedAppliedAmount>(eventArgs.Cache, null, isIncreaseAction);
+		}
+
+		#endregion // Events
+
+		#region Process
+
+		protected virtual void ProcessPayments(List<SOPaymentProcessResult> payments, string action)
+		{
+			SOOrderEntry orderEntry = null;
+			SOInvoiceEntry invoiceEntry = null;
+			ARPaymentEntry paymentEntry = PXGraph.CreateInstance<ARPaymentEntry>();
+			CreatePaymentExtBase<SOOrderEntry, SOOrder, SOAdjust> orderPaymentExt = null;
+			CreatePaymentExtBase<SOInvoiceEntry, ARInvoiceEntry, ARInvoice, ARAdjust2, ARAdjust> invoicePaymentExt = null;
+			ARPaymentEntryPaymentTransaction paymentTransactionExt = paymentEntry.GetExtension<ARPaymentEntryPaymentTransaction>();
+			int paymentIndex = 0;
+
+			foreach (var payment in payments)
+			{
+				try
+				{
+					var actionForPayment = action;
+					if (action == SOPaymentProcessFilter.action.IncreaseAndCaptureCCPayment && payment.CuryIncreasedAuthorizedAmount == null)
+						actionForPayment = SOPaymentProcessFilter.action.CaptureCCPayment;
+
+					if (payment.RelatedDocument == SOPaymentProcessResult.relatedDocument.ListAttribute.Invoice)
+					{
+						if (invoiceEntry == null)
+						{
+							invoiceEntry = PXGraph.CreateInstance<SOInvoiceEntry>();
+							invoicePaymentExt = invoiceEntry.FindImplementation<
+								CreatePaymentExtBase<SOInvoiceEntry, ARInvoiceEntry, ARInvoice, ARAdjust2, ARAdjust>>();
+						}
+
+						ProcessInvoice(actionForPayment, invoiceEntry, invoicePaymentExt, paymentEntry, paymentTransactionExt, payment);
+					}
+					else
+					{
+						if (orderEntry == null)
+						{
+							orderEntry = PXGraph.CreateInstance<SOOrderEntry>();
+							orderPaymentExt = orderEntry.FindImplementation<CreatePaymentExtBase<SOOrderEntry, SOOrder, SOAdjust>>();
+						}
+
+						ProcessOrder(actionForPayment, orderEntry, orderPaymentExt, paymentEntry, paymentTransactionExt, payment);
+					}
+				}
+				catch (Exception exception)
+				{
+					PXProcessing<SOPaymentProcessResult>.SetError(paymentIndex, exception);
+				}
+				finally
+				{
+					payment.ErrorDescription = GetErrorDescription(paymentEntry, paymentTransactionExt, payment);
+
+					paymentIndex++;
+				}
+			}
+		}
+
+		private void InitPaymentEntry(ARPaymentEntry paymentEntry, SOPaymentProcessResult paymentResult)
+		{
+			paymentEntry.Clear();
+			paymentEntry.Document.Current = paymentEntry.Document.Search<ARPayment.refNbr>(paymentResult.RefNbr, paymentResult.DocType);
+			var arPayment = paymentEntry.Document.Current;
+			Payment payment = ((IBqlTable)arPayment).GetExtension<Payment>();
+			if (payment != null && paymentResult.CuryIncreasedAuthorizedAmount != null)
+			{
+				payment.CuryDocBalIncrease = paymentResult.CuryIncreasedAuthorizedAmount;
+				payment.TransactionOrigDocType = paymentResult.RelatedDocumentType;
+				payment.TransactionOrigDocRefNbr = paymentResult.RelatedDocumentNumber;
+				payment.OrigDocAppliedAmount = paymentResult.CuryIncreasedAppliedAmount;
+			}
+		}
+
+		private void InitPaymentTransaction(ARPaymentEntryPaymentTransaction paymentTransaction, SOPaymentProcessResult paymentResult)
+		{
+			if (paymentResult.CuryIncreasedAuthorizedAmount != null)
+			{
+				var payment = paymentTransaction.PaymentDoc.Current;
+				payment.CuryDocBalIncrease = paymentResult.CuryIncreasedAuthorizedAmount;
+				payment.TransactionOrigDocType = paymentResult.RelatedDocumentType;
+				payment.TransactionOrigDocRefNbr = paymentResult.RelatedDocumentNumber;
+				payment.OrigDocAppliedAmount = paymentResult.CuryIncreasedAppliedAmount;
+			}
+		}
+
+		protected virtual void ProcessInvoice(string action, SOInvoiceEntry entry,
+			CreatePaymentExtBase<SOInvoiceEntry, ARInvoiceEntry, ARInvoice, ARAdjust2, ARAdjust> paymentExt,
+			ARPaymentEntry paymentEntry, ARPaymentEntryPaymentTransaction paymentTransactionExt, SOPaymentProcessResult payment)
+		{
+			entry.Clear();
+			entry.Document.Current = entry.Document.Search<SOInvoice.refNbr>(payment.RelatedDocumentNumber, payment.RelatedDocumentType);
+
+			InitPaymentEntry(paymentEntry, payment);
+			InitPaymentTransaction(paymentTransactionExt, payment);
+
+			var adjustments = paymentEntry.Adjustments.SelectMain().Where(a => a.AdjAmt > 0m);
+			var adjustment = adjustments.FirstOrDefault();
+			if (adjustments.Count() != 1 ||
+				adjustment.AdjdRefNbr != payment.RelatedDocumentNumber ||
+				adjustment.AdjdDocType != payment.RelatedDocumentType)
+			{
+				throw new Common.Exceptions.RowNotFoundException(entry.Caches<ARPayment>(), payment.DocType, payment.RefNbr);
+			}
+
+			var adjustment2 = PropertyTransfer.Transfer(adjustment, new ARAdjust2());
+
+			RunAction(action, paymentEntry, paymentTransactionExt, adjustment2, paymentExt);
+
+		}
+
+		protected virtual void ProcessOrder(string action, SOOrderEntry entry, CreatePaymentExtBase<SOOrderEntry, SOOrder, SOAdjust> paymentExt,
+			ARPaymentEntry paymentEntry, ARPaymentEntryPaymentTransaction paymentTransactionExt, SOPaymentProcessResult payment)
+		{
+			entry.Clear();
+			entry.Document.Current = entry.Document.Search<SOOrder.orderNbr>(payment.RelatedDocumentNumber, payment.RelatedDocumentType);
+
+			InitPaymentEntry(paymentEntry, payment);
+			InitPaymentTransaction(paymentTransactionExt, payment);
+
+			var adjustments = paymentEntry.GetOrdersToApplyTabExtension(true).SOAdjustments.SelectMain().Where(a => a.AdjAmt > 0m);
+			var adjustment = adjustments.FirstOrDefault();
+			if (adjustments.Count() != 1 ||
+				adjustment.AdjdOrderNbr != payment.RelatedDocumentNumber ||
+				adjustment.AdjdOrderType != payment.RelatedDocumentType)
+			{
+				throw new Common.Exceptions.RowNotFoundException(entry.Caches<ARPayment>(), payment.DocType, payment.RefNbr);
+			}
+
+			RunAction(action, paymentEntry, paymentTransactionExt, adjustment, paymentExt);
+		}
+
+		protected virtual void RunAction<TGraph, TFirstGraph, TDocument, TDocumentAdjust, TPaymentAdjust>(string action,
+			ARPaymentEntry paymentEntry, ARPaymentEntryPaymentTransaction paymentTransactionExt, TDocumentAdjust adjustment,
+			CreatePaymentExtBase<TGraph, TFirstGraph, TDocument, TDocumentAdjust, TPaymentAdjust> paymentExt)
+			where TGraph : PXGraph<TFirstGraph, TDocument>, new()
+			where TFirstGraph : PXGraph
+			where TDocument : class, IBqlTable, ICreatePaymentDocument, new()
+			where TDocumentAdjust : class, IBqlTable, ICreatePaymentAdjust, IAdjustment, new()
+			where TPaymentAdjust : class, IBqlTable, new()
+		{
+			switch (action)
+			{
+				case SOPaymentProcessFilter.action.CaptureCCPayment:
+					paymentExt.CapturePayment(adjustment, paymentEntry, paymentTransactionExt);
+					break;
+				case SOPaymentProcessFilter.action.VoidExpiredCCPayment:
+					paymentExt.VoidCCTransactionForReAuthorization(adjustment, paymentEntry, paymentTransactionExt);
+					break;
+				case SOPaymentProcessFilter.action.ValidateCCPayment:
+					paymentExt.ValidatePayment(adjustment, paymentEntry, paymentTransactionExt);
+					break;
+				case SOPaymentProcessFilter.action.ReAuthorizeCCPayment:
+					paymentExt.AuthorizePayment(adjustment, paymentEntry, paymentTransactionExt);
+					break;
+				case SOPaymentProcessFilter.action.IncreaseCCPayment:
+					paymentExt.IncreasePayment(adjustment, paymentEntry, paymentTransactionExt, false);
+					break;
+				case SOPaymentProcessFilter.action.IncreaseAndCaptureCCPayment:
+					paymentExt.IncreasePayment(adjustment, paymentEntry, paymentTransactionExt, true);
+					break;
+				default:
+					throw new NotImplementedException();
+			}
+		}
+
+		protected virtual string GetErrorDescription(ARPaymentEntry paymentEntry, ARPaymentEntryPaymentTransaction paymentTransactionExt, SOPaymentProcessResult payment)
+		{
+			try
+			{
+				ExternalTransactionState paymentState = paymentTransactionExt.GetActiveTransactionState();
+				int? tranId = paymentState?.ExternalTransaction?.TransactionID;
+				if (paymentState?.HasErrors == true && tranId != null)
+				{
+					string errorText = new PXSelect<CCProcTran,
+						Where<CCProcTran.transactionID, Equal<Required<CCProcTran.transactionID>>>,
+						OrderBy<Desc<CCProcTran.tranNbr>>>(paymentEntry)
+						.SelectSingle(tranId)?.ErrorText;
+
+					return errorText;
+				}
+
+				return null;
+			}
+			catch (Exception exception)
+			{
+				PXTrace.WriteError(exception);
+				return exception.Message;
+			}
+		}
+
+		private void ShowTranWillBeReauthorizedWarning(PXCache cache, SOPaymentProcessFilter filter)
+		{
+			var action = filter.Action;
+			var voidExpired = action == SOPaymentProcessFilter.action.VoidExpiredCCPayment;
+			if (voidExpired)
+			{
+				cache.RaiseExceptionHandling<SOPaymentProcessFilter.action>(filter, action,
+					new PXSetPropertyException(Messages.TranWillBeReauthorizedWarning, PXErrorLevel.Warning));
+			}
+			else
+			{
+				cache.RaiseExceptionHandling<SOPaymentProcessFilter.action>(filter, action, null);
+			}
+		}
+		#endregion // Process
+	}
+}
